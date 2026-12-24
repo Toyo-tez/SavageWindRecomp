@@ -141,6 +141,8 @@ typedef struct {
 // Command buffer state a draw recorded last, so a draw records only what differs (see dyn_check).
 typedef struct {
     uint64_t epoch;
+    uint32_t dirty;
+    uint32_t vdirty;  // one bit per vertex buffer / offset pair (including ZERO_BINDING)
     VkPipeline pipe;
     VkPipelineLayout layout;
     VkDescriptorSet sets[2];
@@ -174,10 +176,13 @@ extern uint64_t setc_gen;  // shared descriptor sets of the submission in progre
 // (after vk_cmd) a new command buffer or foreign state: nothing is known to be bound.
 static inline void dyn_check(void) {
     if (dc.epoch == dyn_epoch) return;
-    memset(&dc, 0xFF, sizeof dc);  // matches no value (floats: NaN)
+    dc.dirty = ~0u;
+    dc.vdirty = ~0u;
     dc.epoch = dyn_epoch;
 }
-#define DYN_SAME(field, val) (dc.field == (val) ? true : (dc.field = (val), false))
+#define DYN_SAME(field, val, bit) \
+    (!(dc.dirty & (1u << (bit))) && dc.field == (val) ? true : \
+     (dc.field = (val), dc.dirty &= ~(1u << (bit)), false))
 
 // Helpers that stay in exec.c and are shared with the modules it is split into.
 extern const char *snap_reason;

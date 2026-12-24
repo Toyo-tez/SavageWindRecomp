@@ -207,6 +207,11 @@ static uint64_t cum_draws;  // draws so far (vk_pso_wait_needed)
 uint64_t dyn_epoch = 1;
 int no_dyn_cache = -1;
 ExecDrawCache dc;
+// One bit per independently bound state group; vertex bindings have their own mask (17 slots).
+enum {
+    BIT_PIPE, BIT_DT, BIT_DW, BIT_DOP, BIT_STEN, BIT_CULL, BIT_FRONT, BIT_TOPO, BIT_RESTART, BIT_BIAS_ON,
+    BIT_STEN_FACE0, BIT_STEN_FACE1, BIT_BLEND, BIT_BIAS, BIT_LINE_W, BIT_SC, BIT_VP, BIT_SETS, BIT_IBUF,
+};
 ExecPass ps = {.sx = 1, .sy = 1, .samples = 1, .mvec = -1};
 ExecFeedback fbk;
 ExecBarrier barr = {.other = true, .vtx_hazard = true};
@@ -3390,9 +3395,10 @@ static void apply_scissor(void) {
         memcpy(m.sc, st.scissor[0], sizeof m.sc);
     }
     dyn_check();
-    if (!memcmp(&dc.sc, &r, sizeof r)) return;
+    if (!(dc.dirty & (1u << BIT_SC)) && !memcmp(&dc.sc, &r, sizeof r)) return;
     rec_CmdSetScissor(vk_cmd(), 0, 1, &r);
     dc.sc = r;
+    dc.dirty &= ~(1u << BIT_SC);
 }
 
 // Metal convention (y up in NDC, origin top-left) through a negative-height viewport.
@@ -3401,9 +3407,10 @@ static void set_viewport(float x, float y, float w, float h, float zn, float zf)
     if (h == 0) h = 1;
     VkViewport vp = {x, y + h, w, -h, fminf(fmaxf(zn, 0), 1), fminf(fmaxf(zf, 0), 1)};
     dyn_check();
-    if (!memcmp(&dc.vp, &vp, sizeof vp)) return;
+    if (!(dc.dirty & (1u << BIT_VP)) && !memcmp(&dc.vp, &vp, sizeof vp)) return;
     rec_CmdSetViewport(vk_cmd(), 0, 1, &vp);
     dc.vp = vp;
+    dc.dirty &= ~(1u << BIT_VP);
 }
 
 // ================================================================== clears
@@ -9843,7 +9850,7 @@ have_pipe:
     if (no_dyn_cache) vk_dyn_forget();
     dyn_check();
     VkPipeline gp = pipe_current(pp);
-    if (!DYN_SAME(pipe, gp)) rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+    if (!DYN_SAME(pipe, gp, BIT_PIPE)) rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
     uint64_t prof_td_ = profd ? SDL_GetTicksNS() : 0;
     if (profd) prof_key += prof_td_ - prof_tk_;
     ProfZone pz2 = PZ_NOW();
@@ -9853,8 +9860,8 @@ have_pipe:
     static int nodt = -1;
     if (nodt < 0) nodt = getenv("SAVAGEWIND_NO_DEPTH_TEST") != NULL;
     bool dt = st.ds[0] && !nodt && ps.depth;
-    if (!DYN_SAME(dt, (uint32_t)dt)) rec_CmdSetDepthTestEnable(cb, dt);
-    if (!DYN_SAME(dw, (uint32_t)(dt && st.ds[1]))) rec_CmdSetDepthWriteEnable(cb, dt && st.ds[1]);
+    if (!DYN_SAME(dt, (uint32_t)dt, BIT_DT)) rec_CmdSetDepthTestEnable(cb, dt);
+    if (!DYN_SAME(dw, (uint32_t)(dt && st.ds[1]), BIT_DW)) rec_CmdSetDepthWriteEnable(cb, dt && st.ds[1]);
     VkCompareOp dop = dt ? compare_fn(st.ds[2]) : VK_COMPARE_OP_ALWAYS;
     // EQUAL against a depth pre-pass written by a different vertex shader (foliage, trees) needs both shaders to land
     // on identical depths. They do since the translator stopped using unpackHalf2x16 (NVIDIA ran the half math after
@@ -9865,7 +9872,7 @@ have_pipe:
     if (tol < 0) tol = getenv("SAVAGEWIND_VK_EQUAL_TOL") != NULL;
     bool equal_tol = dop == VK_COMPARE_OP_EQUAL && tol;
     if (equal_tol) dop = VK_COMPARE_OP_LESS_OR_EQUAL;
-    if (!DYN_SAME(dop, (uint32_t)dop)) rec_CmdSetDepthCompareOp(cb, dop);
+    if (!DYN_SAME(dop, (uint32_t)dop, BIT_DOP)) rec_CmdSetDepthCompareOp(cb, dop);
     bool sten = st.ds[3] && ps.stencil;
     uint32_t sops = st.ds[5] | st.ds[6] << 8 | st.ds[7] << 16, scmp = st.ds[4], swm[2] = {st.stencil_mask[0], st.stencil_mask[1]};
     uint32_t sref[2] = {(uint32_t)st.stencil_ref[0], (uint32_t)st.stencil_ref[1]};
@@ -9874,42 +9881,46 @@ have_pipe:
         for (int f = 0; f < 2; f++) swm[f] &= ~OUTLINE_BITS, svm[f] &= ~OUTLINE_BITS;  // (the game's own use of it: the other bits)
         if (dt && st.ds[1] && outline_draw(&sops, &scmp, swm, sref, sten)) sten = true;
     }
-    if (!DYN_SAME(sten, (uint32_t)sten)) rec_CmdSetStencilTestEnable(cb, sten);
+    if (!DYN_SAME(sten, (uint32_t)sten, BIT_STEN)) rec_CmdSetStencilTestEnable(cb, sten);
     if (sten) {
         for (int f = 0; f < 2; f++) {
             uint32_t o = f ? sops >> 12 : sops;
             VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
             uint32_t *c = dc.sten_face[f];
+            uint32_t bit = 1u << (BIT_STEN_FACE0 + f);
+            bool dirty = (dc.dirty & bit) != 0;
             uint32_t fail = stencil_op(o & 0xF), pass = stencil_op((o >> 8) & 0xF), zfail = stencil_op((o >> 4) & 0xF);
             uint32_t cmp = compare_fn(f ? scmp >> 4 : scmp & 0xF);
-            if (c[0] != fail || c[1] != pass || c[2] != zfail || c[3] != cmp) {
+            if (dirty || c[0] != fail || c[1] != pass || c[2] != zfail || c[3] != cmp) {
                 rec_CmdSetStencilOp(cb, face, fail, pass, zfail, cmp);
                 c[0] = fail; c[1] = pass; c[2] = zfail; c[3] = cmp;
             }
-            if (c[4] != (svm[f] & 0xFF)) rec_CmdSetStencilCompareMask(cb, face, c[4] = svm[f] & 0xFF);
-            if (c[5] != (swm[f] & 0xFF)) rec_CmdSetStencilWriteMask(cb, face, c[5] = swm[f] & 0xFF);
-            if (c[6] != sref[f]) rec_CmdSetStencilReference(cb, face, c[6] = sref[f]);
+            if (dirty || c[4] != (svm[f] & 0xFF)) rec_CmdSetStencilCompareMask(cb, face, c[4] = svm[f] & 0xFF);
+            if (dirty || c[5] != (swm[f] & 0xFF)) rec_CmdSetStencilWriteMask(cb, face, c[5] = swm[f] & 0xFF);
+            if (dirty || c[6] != sref[f]) rec_CmdSetStencilReference(cb, face, c[6] = sref[f]);
+            dc.dirty &= ~bit;
         }
     }
-    if (memcmp(dc.blend, st.blend_color, sizeof dc.blend)) {
+    if ((dc.dirty & (1u << BIT_BLEND)) || memcmp(dc.blend, st.blend_color, sizeof dc.blend)) {
         rec_CmdSetBlendConstants(cb, st.blend_color);
         memcpy(dc.blend, st.blend_color, sizeof dc.blend);
+        dc.dirty &= ~(1u << BIT_BLEND);
     }
 
     // ---- rasterizer
     uint8_t cull = st.poly[0];
     VkCullModeFlags cm = cull == 1 ? VK_CULL_MODE_FRONT_BIT : cull == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-    if (!DYN_SAME(cull, (uint32_t)cm)) rec_CmdSetCullMode(cb, cm);
+    if (!DYN_SAME(cull, (uint32_t)cm, BIT_CULL)) rec_CmdSetCullMode(cb, cm);
     bool ccw = st.poly[1] == 1;
     static int flipw = -1;  // SAVAGEWIND_VK_FLIP_WINDING: invert the front-face mapping (A/B against Metal)
     if (flipw < 0) flipw = getenv("SAVAGEWIND_VK_FLIP_WINDING") != NULL;
     bool front_ccw = (ccw != vkey_flip) != (flipw != 0);
     VkFrontFace ff = front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-    if (!DYN_SAME(front, (uint32_t)ff)) rec_CmdSetFrontFace(cb, ff);
+    if (!DYN_SAME(front, (uint32_t)ff, BIT_FRONT)) rec_CmdSetFrontFace(cb, ff);
     VkPrimitiveTopology pt = native ? topo : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    if (!DYN_SAME(topo, (uint32_t)pt)) rec_CmdSetPrimitiveTopology(cb, pt);
+    if (!DYN_SAME(topo, (uint32_t)pt, BIT_TOPO)) rec_CmdSetPrimitiveTopology(cb, pt);
     bool restart = st.prim_restart && native && (mode == 3 || mode == 5);
-    if (!DYN_SAME(restart, (uint32_t)restart)) rec_CmdSetPrimitiveRestartEnable(cb, restart);
+    if (!DYN_SAME(restart, (uint32_t)restart, BIT_RESTART)) rec_CmdSetPrimitiveRestartEnable(cb, restart);
     {   // nvnCommandBufferSetLineWidth, at the target's scale (BOTW's noise meter strokes its wave at 3 px, then 1.5 px)
         float lw = 1.0f;
         if (cls == 1 && g_vk.wide_lines) {
@@ -9917,10 +9928,7 @@ have_pipe:
             lw = st.line_width * ps.sy;
             lw = lw < range[0] ? range[0] : lw > range[1] ? range[1] : lw;
         }
-        if (dc.line_w != lw) {  // (NaN after dyn_check: always set)
-            rec_CmdSetLineWidth(cb, lw);
-            dc.line_w = lw;
-        }
+        if (!DYN_SAME(line_w, lw, BIT_LINE_W)) rec_CmdSetLineWidth(cb, lw);
     }
     {
         float f[3] = {0, 0, 0};
@@ -9936,10 +9944,11 @@ have_pipe:
         static int volcano = -1;
         if (volcano < 0) volcano = getenv("SAVAGEWIND_NO_VOLCANO_FIX") == NULL;
         if (volcano && !off && g_cur_fs_hash == UINT64_C(0x5445e4446c0f7ff7)) { f[1] += 8; on = true; }
-        if (!DYN_SAME(bias_on, (uint32_t)on)) rec_CmdSetDepthBiasEnable(cb, on);
-        if (memcmp(dc.bias, f, sizeof f)) {
+        if (!DYN_SAME(bias_on, (uint32_t)on, BIT_BIAS_ON)) rec_CmdSetDepthBiasEnable(cb, on);
+        if ((dc.dirty & (1u << BIT_BIAS)) || memcmp(dc.bias, f, sizeof f)) {
             rec_CmdSetDepthBias(cb, f[1], f[2], f[0]);
             memcpy(dc.bias, f, sizeof f);
+            dc.dirty &= ~(1u << BIT_BIAS);
         }
     }
 
@@ -10109,7 +10118,7 @@ have_pipe:
     VkDescriptorSet sets[2] = {vset, fset};
     if (ndyn > 32) ndyn = 32;
     if (ndyn0 > ndyn) ndyn0 = ndyn;
-    if (OPT_ON(SET_BIND_ONE) && dc.layout == pr->layout && dc.ndyn == (uint32_t)ndyn && dc.ndyn0 == (uint32_t)ndyn0) {
+    if (OPT_ON(SET_BIND_ONE) && !(dc.dirty & (1u << BIT_SETS)) && dc.layout == pr->layout && dc.ndyn == (uint32_t)ndyn && dc.ndyn0 == (uint32_t)ndyn0) {
         // (the same layout, so the set not bound again stays bound: only the stage whose set or offsets changed)
         bool s0 = dc.sets[0] != vset || memcmp(dc.dyn, dyn, (size_t)ndyn0 * 4);
         bool s1 = dc.sets[1] != fset || memcmp(dc.dyn + ndyn0, dyn + ndyn0, (size_t)(ndyn - ndyn0) * 4);
@@ -10120,11 +10129,12 @@ have_pipe:
             dc.sets[0] = vset; dc.sets[1] = fset;
             memcpy(dc.dyn, dyn, (size_t)ndyn * 4);
         }
-    } else if (dc.layout != pr->layout || dc.sets[0] != vset || dc.sets[1] != fset || dc.ndyn != (uint32_t)ndyn ||
+    } else if ((dc.dirty & (1u << BIT_SETS)) || dc.layout != pr->layout || dc.sets[0] != vset || dc.sets[1] != fset || dc.ndyn != (uint32_t)ndyn ||
         memcmp(dc.dyn, dyn, (size_t)ndyn * 4)) {
         rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 2, sets, (uint32_t)ndyn, dyn);
         dc.layout = pr->layout; dc.sets[0] = vset; dc.sets[1] = fset;
         dc.ndyn = (uint32_t)ndyn; dc.ndyn0 = (uint32_t)ndyn0;
+        dc.dirty &= ~(1u << BIT_SETS);
         memcpy(dc.dyn, dyn, (size_t)ndyn * 4);
     }
     if (mvec_draw) rec_CmdPushConstantsMvec(cb, pr->layout, mvec_seq);
@@ -10222,9 +10232,10 @@ have_pipe:
         VkDeviceSize boff = ib.off, base = ib.off & ~(VkDeviceSize)0xFFFFFFFFu;
         if (OPT_ON(IB_FIRST_INDEX) && ib.off % isz == 0 && (ib.off - base) / isz + icount <= 0x7FFFFFFFu)
             first_index = (uint32_t)((ib.off - base) / isz), boff = base;
-        if (dc.ibuf != ib.buf || dc.ioff != boff || dc.itype != (uint32_t)itype_vk) {
+        if ((dc.dirty & (1u << BIT_IBUF)) || dc.ibuf != ib.buf || dc.ioff != boff || dc.itype != (uint32_t)itype_vk) {
             rec_CmdBindIndexBuffer(cb, ib.buf, boff, itype_vk);
             dc.ibuf = ib.buf; dc.ioff = boff; dc.itype = itype_vk;
+            dc.dirty &= ~(1u << BIT_IBUF);
         }
     }
     if (profd) {
@@ -10253,10 +10264,11 @@ have_pipe:
             if (v.addr && v.size && guest_fetch(v.addr, v.size, &dbuf, &doff) && !gmem_vertex_cut(dbuf, doff, v.size)) {
                 if (profd) prof_vertex_direct++;
                 race_probe_note(v.addr, v.size, false);
-                if (dc.vbuf[s] != dbuf || dc.voff[s] != doff) {
+                if ((dc.vdirty & (1u << s)) || dc.vbuf[s] != dbuf || dc.voff[s] != doff) {
                     if (vb_one) vbufs[s] = dbuf, voffs[s] = doff;
                     else rec_CmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
                     dc.vbuf[s] = dbuf; dc.voff[s] = doff;
+                    dc.vdirty &= ~(1u << s);
                     vdirty |= 1u << s;
                 }
                 continue;
@@ -10280,10 +10292,11 @@ have_pipe:
             }
         }
         VkDeviceSize off = sp.off;
-        if (dc.vbuf[s] != sp.buf || dc.voff[s] != off) {
+        if ((dc.vdirty & (1u << s)) || dc.vbuf[s] != sp.buf || dc.voff[s] != off) {
             if (vb_one) vbufs[s] = sp.buf, voffs[s] = off;
             else rec_CmdBindVertexBuffers(cb, (uint32_t)s, 1, &sp.buf, &off);
             dc.vbuf[s] = sp.buf; dc.voff[s] = off;
+            dc.vdirty &= ~(1u << s);
             vdirty |= 1u << s;
         }
     }
